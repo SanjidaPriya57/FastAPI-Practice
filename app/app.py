@@ -1,47 +1,106 @@
-from fastapi import FastAPI, HTTPException
-from httpx import post
-from httpx import post
-from app.schemas import PostCreate, PostResponse
+from fastapi import FastAPI, HTTPException, File, UploadFile, Form, Depends
+from app.db import Post, create_db_and_tables, get_async_session
+from sqlalchemy.ext.asyncio import AsyncSession
+from contextlib import asynccontextmanager
+from sqlalchemy import select
+from app.images import imagekit
+from imagekitio.models.UploadFileRequestOptions import UploadFileRequestOptions
 
-app = FastAPI()
-
-
-text_posts = {
-    "1": {"title": "Post 1", "content": "This is content for post 1"},
-    "2": {"title": "Post 2", "content": "This is content for post 2"},
-    "3": {"title": "Post 3", "content": "This is content for post 3"},
-    "4": {"title": "Post 4", "content": "This is content for post 4"},
-    "5": {"title": "Post 5", "content": "This is content for post 5"},
-    "6": {"title": "Post 6", "content": "This is content for post 6"},
-    "7": {"title": "Post 7", "content": "This is content for post 7"},
-    "8": {"title": "Post 8", "content": "This is content for post 8"},
-    "9": {"title": "Post 9", "content": "This is content for post 9"},
-    "10": {"title": "Post 10", "content": "This is content for post 10"},
-    "11": {"title": "Post 11", "content": "This is content for post 11"},
-    "12": {"title": "Post 12", "content": "This is content for post 12"},
-    "13": {"title": "Post 13", "content": "This is content for post 13"},
-    "14": {"title": "Post 14", "content": "This is content for post 14"},
-    "15": {"title": "Post 15", "content": "This is content for post 15"}
-}
+import os
+import uuid
+import tempfile
+import shutil
 
 
-@app.get("/posts")
-def get_all_posts(limit: int = None):
-    if limit:
-        return list(text_posts.values())[:limit]
-    return text_posts
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await create_db_and_tables()
+    yield
+
+app = FastAPI(lifespan=lifespan)
+
+# upload
 
 
-@app.get("/posts/{id}")
-def get_post(id: str):
-    if id not in text_posts:
-        raise HTTPException(status_code=404, detail="post not found")
+@app.post("/upload")
+async def upload_file(
+    file: UploadFile = File(...),
+    caption: str = Form(""),
+    session: AsyncSession = Depends(get_async_session)
+):
 
-    return text_posts.get(id)
+    temp_file_path = None
+
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(file.filename)[1]) as temp_file:
+            temp_file_path = temp_file.name
+            shutil.copyfileobj(file.file, temp_file)
+
+        upload_result = imagekit.upload_file(
+            file=open(temp_file_path, "rb"),
+            file_name=file.filename,
+            options=UploadFileRequestOptions(
+                use_unique_file_name=True,
+                tags=["backend-upload"]
+            )
+        )
+
+        if upload_result.response.http_status_code == 200:
+
+            post = Post(
+                caption=caption,
+                url="dummy url",
+                file_type="photo",
+                file_name="dummy name"
+            )
+            session.add(post)
+            await session.commit()
+            await session.refresh(post)
+            return post
 
 
-@app.post("/posts")
-def create_post(post: PostCreate) -> PostResponse:
-    new_post = {"title": post.title, "content": post.content}
-    text_posts[int(max(text_posts.keys())) + 1] = new_post
-    return new_post
+# upload
+
+
+@app.get("/feed")
+async def get_feed(
+    session: AsyncSession = Depends(get_async_session)
+):
+    result = await session.execute(select(Post).order_by(Post.created_at.desc()))
+    posts = [row[0] for row in result.all()]
+
+    posts_data = []
+    for post in posts:
+        posts_data.append(
+            {
+                "id": str(post.id),
+                "caption": post.caption,
+                "url": post.url,
+                "file_type": post.file_type,
+                "file_name": post.file_name,
+                "created_at": post.created_at.isoformat()
+            }
+        )
+    return {"posts": posts_data}
+
+
+# @app.get("/posts")
+# def get_all_posts(limit: int = None):
+#     if limit:
+#         return list(text_posts.values())[:limit]
+#     return text_posts
+
+
+# @app.get("/posts/{id}")
+# def get_post(id: str):
+#     if id not in text_posts:
+#         raise HTTPException(status_code=404, detail="post not found")
+
+#     return text_posts.get(id)
+
+
+# @app.post("/posts")
+# def create_post(post: PostCreate) -> PostResponse:
+#     new_post = {"title": post.title, "content": post.content}
+#     text_posts[int(max(text_posts.keys())) + 1] = new_post
+#     return new_post
